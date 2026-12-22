@@ -12,6 +12,7 @@ import (
 	"github.com/sagernet/sing-wireguard"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
+	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
@@ -27,8 +28,8 @@ type Options struct {
 	Device          Device
 	Logger          logger.Logger
 	FrontHeadroom   int
-	ListenPacket    func(context.Context, string, netip.AddrPort) (net.PacketConn, error)
-	Connect         func(context.Context, M.Socksaddr) (net.Conn, error)
+	Listener        Listener
+	Connected       bool
 	OnListenerError func(context.Context, error)
 	Lookup          func(context.Context, string) ([]netip.Addr, error)
 	OnActivity      func(inbound bool, firstSize int, total int64)
@@ -85,7 +86,8 @@ func (t *Transport) Endpoint(address M.Socksaddr, reserved [3]byte) wireguard.En
 	if reserved != [3]byte{} {
 		t.hasReserved.Store(true)
 	}
-	if runtime.GOOS == "darwin" && t.mode != modeDetour && t.options.Connect != nil {
+	canConnect := runtime.GOOS == "darwin" || (runtime.GOOS == "linux" || runtime.GOOS == "android") && t.options.Connected
+	if canConnect && t.mode != modeDetour {
 		t.peers++
 		if t.peers == 1 && address.IsIP() {
 			t.mode = modeConnected
@@ -117,16 +119,16 @@ func (t *Transport) Bind(ctx context.Context, port uint16) (uint16, error) {
 		}
 		return 0, nil
 	}
-	sockets, err := ListenPair(ctx, t.options.ListenPacket, port, t.readOptions, false)
+	sockets, err := ListenPair(ctx, t.options.Listener, t.options.Logger, port, t.readOptions, false)
 	if err != nil {
 		cancel()
 		return 0, err
 	}
 	for index, socket := range sockets {
-		if socket == nil {
+		if socket == nil || socket.native == nil {
 			continue
 		}
-		err = socket.enableSticky(index == 1)
+		err = socket.native.enableSticky(index == 1)
 		if err != nil {
 			cancel()
 			for _, socket := range sockets {
@@ -141,7 +143,7 @@ func (t *Transport) Bind(ctx context.Context, port uint16) (uint16, error) {
 	t.current.Store(b)
 	for index, socket := range b.sockets {
 		if socket != nil {
-			t.readers.Go(func() { b.receive(index, socket) })
+			socket.StartReaders(&t.readers, func(socket *Socket) { b.receive(index, socket) })
 		}
 	}
 	port = cmp.Or(sockets[0].LocalPort(), sockets[1].LocalPort())
@@ -185,11 +187,15 @@ func (b *binding) dial(index int, destination M.Socksaddr) (*Socket, error) {
 	}
 	var socket *Socket
 	if b.mode == modeConnected {
-		conn, err := b.options.Connect(b.ctx, destination)
+		var listenerControl control.Func
+		if b.options.Listener != nil {
+			listenerControl = b.options.Listener.UDPListenerControl()
+		}
+		var err error
+		socket, err = dialSocket(b.ctx, destination, listenerControl, b.readOptions)
 		if err != nil {
 			return nil, err
 		}
-		socket = newConnectedSocket(conn, destination, b.readOptions)
 	} else {
 		conn, err := b.dialer.ListenPacket(b.ctx, destination)
 		if err != nil {
@@ -252,10 +258,14 @@ func (b *binding) send(batch *packetBatch, packets []*buf.Buffer, destination M.
 func (b *binding) receive(index int, socket *Socket) {
 	var batch [bufio.DefaultPacketReadBatchSize]wireguard.Datagram
 	var remote *source
+	replySocket := socket
+	if b.mode == modeListen {
+		replySocket = b.sockets[index]
+	}
 	for {
 		packets, addresses, locals, err := socket.readPackets()
 		if err != nil {
-			if b.ctx.Err() != nil {
+			if b.ctx.Err() != nil || socket.Closed() {
 				return
 			}
 			if b.mode == modeListen {
@@ -281,7 +291,7 @@ func (b *binding) receive(index int, socket *Socket) {
 				clear(packet.Bytes()[1:4])
 			}
 			if remote == nil || remote.address != address || remote.local != local || remote.reserved != reserved {
-				remote = &source{binding: b, socket: socket, address: address, local: local, reserved: reserved}
+				remote = &source{binding: b, socket: replySocket, address: address, local: local, reserved: reserved}
 			}
 			batch[i] = wireguard.Datagram{Source: remote, Buffer: packet}
 		}

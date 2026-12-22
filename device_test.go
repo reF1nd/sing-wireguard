@@ -6,7 +6,6 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/binary"
-	"net"
 	"net/netip"
 	"testing"
 	"time"
@@ -53,13 +52,6 @@ func newNode(t *testing.T, workers int) *node {
 	n.transport = udp.NewTransport(udp.Options{
 		Device: n.Device,
 		Logger: logger.NOP(),
-		ListenPacket: func(_ context.Context, network string, address netip.AddrPort) (net.PacketConn, error) {
-			loopback := netip.IPv6Loopback()
-			if address.Addr().Is4() {
-				loopback = netip.MustParseAddr("127.0.0.1")
-			}
-			return net.ListenUDP(network, net.UDPAddrFromAddrPort(netip.AddrPortFrom(loopback, address.Port())))
-		},
 		OnListenerError: func(_ context.Context, err error) {
 			t.Error(err)
 		},

@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
-	"net"
 	"net/netip"
 	"os"
 	"testing"
@@ -91,15 +90,8 @@ func exchange(t *testing.T, hybrid, referenceFirst bool) {
 		t.Fatal(err)
 	}
 	transport := udp.NewTransport(udp.Options{
-		Device: local,
-		Logger: logger.NOP(),
-		ListenPacket: func(_ context.Context, network string, address netip.AddrPort) (net.PacketConn, error) {
-			ip := loopback
-			if address.Addr().Is6() {
-				ip = netip.IPv6Loopback()
-			}
-			return net.ListenUDP(network, net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, address.Port())))
-		},
+		Device:          local,
+		Logger:          logger.NOP(),
 		OnListenerError: func(_ context.Context, err error) { t.Error(err) },
 	})
 	t.Cleanup(func() {

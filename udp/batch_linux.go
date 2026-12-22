@@ -1,12 +1,13 @@
-//go:build linux && !android
-
 package udp
 
 import (
 	"encoding/binary"
 	"io"
+	"math"
+	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -21,9 +22,10 @@ import (
 )
 
 const (
-	stickyControlSize = 64
-	maxSegments       = 64
-	maxSegmentedSize  = 65507
+	controlSize      = 64
+	groBatchSize     = 16
+	maxSegments      = 64
+	maxSegmentedSize = 65507
 )
 
 type packetInfo struct {
@@ -36,22 +38,25 @@ type mmsghdr struct {
 	length uint32
 }
 
-type stickyConn struct {
+type udpBatchConn struct {
 	rawConn syscall.RawConn
-	is6     bool
+	remote  M.Socksaddr
 	options N.ReadWaitOptions
 
-	readFunc func(fd uintptr) bool
-	readN    int
-	readErr  error
-	buffers  []*buf.Buffer
-	names    []unix.RawSockaddrAny
-	iovecs   []unix.Iovec
-	controls [][stickyControlSize]byte
-	messages []mmsghdr
-	packets  []*buf.Buffer
-	sources  []M.Socksaddr
-	locals   []packetInfo
+	readFunc   func(fd uintptr) bool
+	readN      int
+	readIndex  int
+	readOffset int
+	gro        bool
+	readErr    error
+	buffers    []*buf.Buffer
+	names      []unix.RawSockaddrAny
+	iovecs     []unix.Iovec
+	controls   [][controlSize]byte
+	messages   []mmsghdr
+	packets    []*buf.Buffer
+	sources    []M.Socksaddr
+	locals     []packetInfo
 
 	writeAccess    sync.Mutex
 	writeFunc      func(fd uintptr) bool
@@ -61,7 +66,7 @@ type stickyConn struct {
 	local          packetInfo
 	pending        []*buf.Buffer
 	writeIovecs    []unix.Iovec
-	writeControls  [][stickyControlSize]byte
+	writeControls  [][controlSize]byte
 	writeMessages  []mmsghdr
 	writeFirst     []int
 	unsent         []mmsghdr
@@ -69,54 +74,92 @@ type stickyConn struct {
 	messageTooLong bool
 }
 
-func newStickyConn(conn syscall.Conn, is6 bool, options N.ReadWaitOptions) (*stickyConn, error) {
+func newBatchConn(conn *net.UDPConn, remote M.Socksaddr, options N.ReadWaitOptions) batchConn {
 	rawConn, err := conn.SyscallConn()
 	if err != nil {
-		return nil, err
+		return nil
 	}
-	err = control.Raw(rawConn, func(fd uintptr) error {
+	c := &udpBatchConn{rawConn: rawConn, remote: remote, options: options}
+	err = rawConn.Control(func(fd uintptr) {
+		_, err := unix.GetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_SEGMENT)
+		c.segmentOff = err != nil
+		// Kernels before 5.12 can enable UDP_GRO but cannot read it back.
+		gro, err := unix.GetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO)
+		c.gro = err == nil && (gro != 0 || unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 1) == nil)
+	})
+	if err != nil {
+		return nil
+	}
+	size := options.BatchSize
+	if c.gro {
+		size = min(size, groBatchSize)
+	}
+	c.buffers = make([]*buf.Buffer, size)
+	c.iovecs = make([]unix.Iovec, size)
+	c.controls = make([][controlSize]byte, size)
+	c.messages = make([]mmsghdr, size)
+	c.packets = make([]*buf.Buffer, options.BatchSize)
+	c.sources = make([]M.Socksaddr, options.BatchSize)
+	if !remote.IsValid() {
+		c.names = make([]unix.RawSockaddrAny, size)
+	}
+	for i := range c.messages {
+		header := &c.messages[i].header
+		if c.names != nil {
+			header.Name = (*byte)(unsafe.Pointer(&c.names[i]))
+		}
+		header.Iov = &c.iovecs[i]
+		header.SetIovlen(1)
+		header.Control = &c.controls[i][0]
+	}
+	if c.gro {
+		c.messages = c.messages[:1]
+	}
+	c.readFunc = c.read
+	c.writeFunc = c.write
+	return c
+}
+
+func (c *udpBatchConn) enableSticky(is6 bool) error {
+	if runtime.GOOS == "android" {
+		return nil
+	}
+	err := control.Raw(c.rawConn, func(fd uintptr) error {
 		if is6 {
 			return unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_RECVPKTINFO, 1)
 		}
 		return unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_PKTINFO, 1)
 	})
+	if E.IsMulti(err, syscall.ENOPROTOOPT, syscall.EOPNOTSUPP) {
+		return nil
+	}
 	if err != nil {
-		return nil, E.Cause(err, "enable packet info")
+		return E.Cause(err, "enable packet info")
 	}
-	c := &stickyConn{
-		rawConn:  rawConn,
-		is6:      is6,
-		options:  options,
-		buffers:  make([]*buf.Buffer, options.BatchSize),
-		names:    make([]unix.RawSockaddrAny, options.BatchSize),
-		iovecs:   make([]unix.Iovec, options.BatchSize),
-		controls: make([][stickyControlSize]byte, options.BatchSize),
-		messages: make([]mmsghdr, options.BatchSize),
-		packets:  make([]*buf.Buffer, options.BatchSize),
-		sources:  make([]M.Socksaddr, options.BatchSize),
-		locals:   make([]packetInfo, options.BatchSize),
-	}
-	c.readFunc = c.read
-	c.writeFunc = c.write
-	return c, nil
+	c.locals = make([]packetInfo, c.options.BatchSize)
+	return nil
 }
 
-func (c *stickyConn) read(fd uintptr) bool {
+func (c *udpBatchConn) read(fd uintptr) bool {
+	if c.readN == len(c.messages) && len(c.messages) < cap(c.messages) {
+		c.messages = c.messages[:min(2*c.readN, cap(c.messages))]
+	}
 	for i := range c.messages {
-		buffer := c.buffers[i]
-		if buffer == nil {
-			buffer = c.options.NewPacketBuffer()
+		if c.buffers[i] == nil {
+			var buffer *buf.Buffer
+			if c.gro {
+				buffer = buf.NewSize(math.MaxUint16)
+			} else {
+				buffer = c.options.NewPacketBuffer()
+			}
 			c.buffers[i] = buffer
+			c.iovecs[i] = buffer.Iovec(buffer.FreeLen())
 		}
-		c.iovecs[i] = buffer.Iovec(buffer.FreeLen())
-		c.messages[i] = mmsghdr{}
 		header := &c.messages[i].header
-		header.Name = (*byte)(unsafe.Pointer(&c.names[i]))
-		header.Namelen = unix.SizeofSockaddrAny
-		header.Iov = &c.iovecs[i]
-		header.SetIovlen(1)
-		header.Control = &c.controls[i][0]
-		header.SetControllen(stickyControlSize)
+		if c.names != nil {
+			header.Namelen = unix.SizeofSockaddrAny
+		}
+		header.SetControllen(controlSize)
 	}
 	for {
 		n, errno := mmsg(unix.SYS_RECVMMSG, fd, c.messages)
@@ -134,63 +177,128 @@ func (c *stickyConn) read(fd uintptr) bool {
 	}
 }
 
-func (c *stickyConn) readPackets() ([]*buf.Buffer, []M.Socksaddr, []packetInfo, error) {
-	err := c.rawConn.Read(c.readFunc)
-	if err == nil {
-		err = c.readErr
-	}
-	if err == nil && c.readN == 0 {
-		err = io.EOF
-	}
-	if err != nil {
+func (c *udpBatchConn) receive() error {
+	c.readIndex = 0
+	for {
+		err := c.rawConn.Read(c.readFunc)
+		if err == nil {
+			err = c.readErr
+		}
+		if err == nil && c.readN == 0 {
+			err = io.EOF
+		}
+		if err == nil {
+			return nil
+		}
 		buf.ReleaseMulti(c.buffers)
 		clear(c.buffers)
-		return nil, nil, nil, err
+		clear(c.iovecs)
+		c.readN = 0
+		if !c.gro || !offloadError(err) {
+			return err
+		}
+		if disableErr := control.Raw(c.rawConn, func(fd uintptr) error {
+			return unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 0)
+		}); disableErr != nil {
+			return err
+		}
+		c.gro = false
+		c.messages = c.messages[:cap(c.messages)]
 	}
-	for i := range c.readN {
-		buffer := c.buffers[i]
-		c.buffers[i] = nil
-		message := &c.messages[i]
-		buffer.Truncate(int(message.length))
-		c.options.PostReturn(buffer)
-		c.packets[i] = buffer
-		c.sources[i] = M.SocksaddrFromRawSockaddrAny(&c.names[i])
-		c.locals[i] = parsePacketInfo(c.controls[i][:message.header.Controllen])
-	}
-	return c.packets[:c.readN], c.sources[:c.readN], c.locals[:c.readN], nil
 }
 
-func parsePacketInfo(control []byte) packetInfo {
+func (c *udpBatchConn) readPackets() ([]*buf.Buffer, []M.Socksaddr, []packetInfo, error) {
+	count := 0
+	for count == 0 {
+		if c.readIndex == c.readN {
+			if err := c.receive(); err != nil {
+				return nil, nil, nil, err
+			}
+		}
+		for c.readIndex < c.readN && count < len(c.packets) {
+			i := c.readIndex
+			message := &c.messages[i]
+			if message.header.Flags&(unix.MSG_TRUNC|unix.MSG_CTRUNC) != 0 {
+				c.readIndex++
+				continue
+			}
+			source := c.remote
+			if c.names != nil {
+				source = M.SocksaddrFromRawSockaddrAny(&c.names[i])
+			}
+			local, segmentSize := parseControl(c.controls[i][:message.header.Controllen])
+			length := int(message.length)
+			if !c.gro || segmentSize == 0 {
+				segmentSize = length
+			}
+			for count < len(c.packets) {
+				size := min(segmentSize, length-c.readOffset)
+				packet := c.buffers[i]
+				if c.gro {
+					packet = c.options.NewBufferSize(size)
+					copy(packet.Extend(size), c.buffers[i].Range(c.readOffset, c.readOffset+size))
+				} else {
+					c.buffers[i] = nil
+					packet.Truncate(size)
+				}
+				c.options.PostReturn(packet)
+				c.packets[count] = packet
+				c.sources[count] = source
+				if c.locals != nil {
+					c.locals[count] = local
+				}
+				count++
+				c.readOffset += size
+				if c.readOffset == length {
+					c.readOffset = 0
+					c.readIndex++
+					break
+				}
+			}
+		}
+	}
+	locals := c.locals
+	if locals != nil {
+		locals = locals[:count]
+	}
+	return c.packets[:count], c.sources[:count], locals, nil
+}
+
+func parseControl(control []byte) (local packetInfo, segmentSize int) {
 	for len(control) >= unix.SizeofCmsghdr {
 		header, data, remaining, err := unix.ParseOneSocketControlMessage(control)
 		if err != nil {
 			break
 		}
 		switch {
+		case header.Level == unix.IPPROTO_UDP && header.Type == unix.UDP_GRO && len(data) >= 4:
+			segmentSize = int(binary.NativeEndian.Uint32(data))
 		case header.Level == unix.IPPROTO_IP && header.Type == unix.IP_PKTINFO && len(data) >= unix.SizeofInet4Pktinfo:
 			info := (*unix.Inet4Pktinfo)(unsafe.Pointer(&data[0]))
-			return packetInfo{address: netip.AddrFrom4(info.Spec_dst), index: uint32(info.Ifindex)}
+			local = packetInfo{address: netip.AddrFrom4(info.Spec_dst), index: uint32(info.Ifindex)}
 		case header.Level == unix.IPPROTO_IPV6 && header.Type == unix.IPV6_PKTINFO && len(data) >= unix.SizeofInet6Pktinfo:
 			info := (*unix.Inet6Pktinfo)(unsafe.Pointer(&data[0]))
-			return packetInfo{address: netip.AddrFrom16(info.Addr), index: info.Ifindex}
+			local = packetInfo{address: netip.AddrFrom16(info.Addr), index: info.Ifindex}
 		}
 		control = remaining
 	}
-	return packetInfo{}
+	return local, segmentSize
 }
 
-func (c *stickyConn) writePackets(packets []*buf.Buffer, destination M.Socksaddr, local packetInfo) error {
+func (c *udpBatchConn) writePackets(packets []*buf.Buffer, destination M.Socksaddr, local packetInfo) error {
 	c.writeAccess.Lock()
 	defer c.writeAccess.Unlock()
 	defer buf.ReleaseMulti(packets)
-	c.nameLen = M.AddrPortToRawSockaddrAny(&c.name, destination.AddrPort(), c.is6)
+	if c.names != nil {
+		c.nameLen = M.AddrPortToRawSockaddrAny(&c.name, destination.AddrPort(), destination.IsIPv6())
+	}
 	c.local = local
 	c.pending = packets
 	c.prepare(0, !c.segmentOff)
 	c.writeErr, c.messageTooLong = 0, false
 	err := c.rawConn.Write(c.writeFunc)
 	c.pending = nil
-	clear(c.writeIovecs)
+	clear(c.writeIovecs[:len(packets)])
 	clear(c.writeMessages)
 	if c.writeErr != 0 {
 		err = os.NewSyscallError("sendmmsg", c.writeErr)
@@ -200,7 +308,7 @@ func (c *stickyConn) writePackets(packets []*buf.Buffer, destination M.Socksaddr
 	return err
 }
 
-func (c *stickyConn) prepare(start int, segment bool) {
+func (c *udpBatchConn) prepare(start int, segment bool) {
 	packets := c.pending[start:]
 	c.writeIovecs = growSlice(c.writeIovecs, len(packets))
 	c.writeControls = growSlice(c.writeControls, len(packets))
@@ -227,13 +335,15 @@ func (c *stickyConn) prepare(start int, segment bool) {
 			c.writeIovecs[i] = packets[i].Iovec(packets[i].Len())
 		}
 		var message mmsghdr
-		message.header.Name = (*byte)(unsafe.Pointer(&c.name))
-		message.header.Namelen = c.nameLen
+		if c.names != nil {
+			message.header.Name = (*byte)(unsafe.Pointer(&c.name))
+			message.header.Namelen = c.nameLen
+		}
 		message.header.Iov = &c.writeIovecs[first]
 		message.header.SetIovlen(end - first)
 		controlData := c.writeControls[len(c.writeMessages)][:0]
 		if c.local.address.IsValid() {
-			if c.is6 {
+			if c.local.address.Is6() {
 				var data []byte
 				controlData, data = appendControl(controlData, unix.IPPROTO_IPV6, unix.IPV6_PKTINFO, unix.SizeofInet6Pktinfo)
 				*(*unix.Inet6Pktinfo)(unsafe.Pointer(&data[0])) = unix.Inet6Pktinfo{Addr: c.local.address.As16(), Ifindex: c.local.index}
@@ -270,7 +380,7 @@ func appendControl(controlData []byte, level int32, controlType int32, size int)
 	return controlData, controlData[offset+unix.CmsgLen(0) : offset+unix.CmsgLen(size)]
 }
 
-func (c *stickyConn) write(fd uintptr) bool {
+func (c *udpBatchConn) write(fd uintptr) bool {
 	for len(c.unsent) > 0 {
 		n, errno := mmsg(unix.SYS_SENDMMSG, fd, c.unsent)
 		switch errno {
@@ -295,18 +405,22 @@ func (c *stickyConn) write(fd uintptr) bool {
 		case errno == syscall.EMSGSIZE:
 			c.messageTooLong = true
 			c.unsent = c.unsent[1:]
+		case segmented && offloadError(errno):
+			c.segmentOff = true
+			c.prepare(first, false)
 		case c.local.address.IsValid():
 			c.local = packetInfo{}
 			c.prepare(first, !c.segmentOff)
-		case segmented && (errno == syscall.EINVAL || errno == syscall.EIO || errno == syscall.ENOPROTOOPT || errno == syscall.EOPNOTSUPP):
-			c.segmentOff = true
-			c.prepare(first, false)
 		default:
 			c.writeErr = errno
 			return true
 		}
 	}
 	return true
+}
+
+func offloadError(err error) bool {
+	return E.IsMulti(err, syscall.EINVAL, syscall.EIO, syscall.ENOPROTOOPT, syscall.EOPNOTSUPP)
 }
 
 func mmsg(trap uintptr, fd uintptr, messages []mmsghdr) (int, syscall.Errno) {
