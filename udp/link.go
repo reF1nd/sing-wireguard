@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"github.com/sagernet/sing-wireguard"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -11,7 +12,7 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 )
 
-type linkState uint8
+type linkState uint32
 
 const (
 	linkStopped linkState = iota
@@ -27,7 +28,17 @@ type Link[T any] struct {
 	logger    logger.Logger
 	port      uint16
 	access    sync.Mutex
-	state     linkState
+	state     atomic.Uint32
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (l *Link[T]) loadState() linkState {
+	return linkState(l.state.Load())
+}
+
+func (l *Link[T]) setStateLocked(state linkState) {
+	l.state.Store(uint32(state))
 }
 
 func NewLink[T any](ctx context.Context, device *wireguard.Device[T], options Options, port uint16) *Link[T] {
@@ -51,52 +62,68 @@ func (l *Link[T]) Endpoint(address M.Socksaddr, reserved [3]byte) wireguard.Endp
 func (l *Link[T]) Start() error {
 	l.access.Lock()
 	defer l.access.Unlock()
-	switch l.state {
+	switch l.loadState() {
 	case linkClosed:
 		return net.ErrClosed
 	case linkRunning:
 		return nil
 	}
-	l.state = linkPending
 	return l.bindLocked()
+}
+
+// Running reports whether the link is bound and the device has been started.
+// It performs a lock-free atomic read and never blocks on in-flight binds.
+func (l *Link[T]) Running() bool {
+	return l.loadState() == linkRunning
+}
+
+// Pending reports whether the link is currently binding or waiting for recovery
+// after a failed bind or rebind. It performs a lock-free atomic read and is an
+// observation only; it does not synchronize with Device.Suspend completion.
+func (l *Link[T]) Pending() bool {
+	return l.loadState() == linkPending
 }
 
 func (l *Link[T]) Suspend() {
 	l.access.Lock()
 	defer l.access.Unlock()
-	if l.state == linkRunning {
+	previous := l.loadState()
+	if previous == linkClosed {
+		return
+	}
+	l.setStateLocked(linkStopped)
+	if previous == linkRunning {
 		l.transport.Unbind()
 		l.device.Suspend()
-	}
-	if l.state != linkClosed {
-		l.state = linkStopped
 	}
 }
 
 func (l *Link[T]) Rebind() error {
 	l.access.Lock()
 	defer l.access.Unlock()
-	if l.state == linkStopped || l.state == linkClosed {
+	switch l.loadState() {
+	case linkStopped, linkClosed:
 		return nil
 	}
 	return l.bindLocked()
 }
 
 func (l *Link[T]) bindLocked() error {
+	wasRunning := l.loadState() == linkRunning
+	l.setStateLocked(linkPending)
 	_, err := l.transport.Bind(l.ctx, l.port)
 	if err != nil {
-		if l.state == linkRunning {
+		if wasRunning {
 			l.device.Suspend()
-			l.state = linkPending
 		}
 		return err
 	}
-	if l.state == linkPending {
-		l.device.Start()
-		l.state = linkRunning
-	} else {
+	if wasRunning {
 		l.device.Refresh()
+	} else {
+		l.device.Start()
 	}
+	l.setStateLocked(linkRunning)
 	return nil
 }
 
@@ -108,7 +135,7 @@ func (l *Link[T]) listenerError(ctx context.Context, err error) {
 func (l *Link[T]) rebind(ctx context.Context) {
 	l.access.Lock()
 	defer l.access.Unlock()
-	if l.state != linkRunning || ctx.Err() != nil {
+	if l.loadState() != linkRunning || ctx.Err() != nil {
 		return
 	}
 	err := l.bindLocked()
@@ -118,8 +145,11 @@ func (l *Link[T]) rebind(ctx context.Context) {
 }
 
 func (l *Link[T]) Close() error {
-	l.access.Lock()
-	defer l.access.Unlock()
-	l.state = linkClosed
-	return E.Errors(l.transport.Close(), l.device.Close())
+	l.closeOnce.Do(func() {
+		l.access.Lock()
+		l.setStateLocked(linkClosed)
+		l.access.Unlock()
+		l.closeErr = E.Errors(l.transport.Close(), l.device.Close())
+	})
+	return l.closeErr
 }

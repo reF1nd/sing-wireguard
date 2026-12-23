@@ -55,6 +55,13 @@ type Transport struct {
 	readers     sync.WaitGroup
 }
 
+type pendingDial struct {
+	done        chan struct{}
+	destination M.Socksaddr
+	socket      *Socket
+	err         error
+}
+
 type binding struct {
 	*Transport
 	ctx        context.Context
@@ -62,6 +69,7 @@ type binding struct {
 	mode       socketMode
 	generation uint64
 	sockets    [2]*Socket
+	dialing    [2]*pendingDial
 	dialAccess sync.Mutex
 }
 
@@ -164,36 +172,112 @@ func (t *Transport) Close() error {
 }
 
 func (b *binding) dial(index int, destination M.Socksaddr) (*Socket, error) {
-	b.dialAccess.Lock()
-	defer b.dialAccess.Unlock()
-	if b.ctx.Err() != nil {
-		return nil, net.ErrClosed
+	for {
+		b.dialAccess.Lock()
+		if b.ctx.Err() != nil {
+			b.dialAccess.Unlock()
+			return nil, net.ErrClosed
+		}
+		if socket := b.sockets[index]; socket != nil {
+			if b.mode == modeDetour || socket.remote == destination {
+				b.dialAccess.Unlock()
+				return socket, nil
+			}
+		}
+		pending := b.dialing[index]
+		if pending != nil {
+			sameTarget := b.mode == modeDetour || pending.destination == destination
+			b.dialAccess.Unlock()
+			select {
+			case <-pending.done:
+				if !sameTarget {
+					continue
+				}
+				if pending.err != nil {
+					return nil, pending.err
+				}
+				if b.ctx.Err() != nil {
+					return nil, net.ErrClosed
+				}
+				return pending.socket, nil
+			case <-b.ctx.Done():
+				return nil, net.ErrClosed
+			}
+		}
+		pending = &pendingDial{
+			done:        make(chan struct{}),
+			destination: destination,
+		}
+		b.dialing[index] = pending
+		b.dialAccess.Unlock()
+
+		go b.runDial(index, destination, pending)
+
+		select {
+		case <-pending.done:
+			if pending.err != nil {
+				return nil, pending.err
+			}
+			if b.ctx.Err() != nil {
+				return nil, net.ErrClosed
+			}
+			return pending.socket, nil
+		case <-b.ctx.Done():
+			return nil, net.ErrClosed
+		}
 	}
-	if socket := b.sockets[index]; socket != nil {
-		if b.mode == modeDetour || socket.remote == destination {
-			return socket, nil
+}
+
+func (b *binding) runDial(index int, destination M.Socksaddr, pending *pendingDial) {
+	var (
+		socket *Socket
+		err    error
+	)
+	if b.mode == modeConnected {
+		socket, err = dialSocket(b.ctx, b.options.UDPListener, destination, b.readOptions)
+	} else {
+		conn, listenErr := b.options.UDPDetour.ListenPacket(b.ctx, destination)
+		if listenErr != nil {
+			err = listenErr
+		} else {
+			socket = newDetourSocket(conn, b.readOptions)
+		}
+	}
+
+	b.dialAccess.Lock()
+	if b.dialing[index] == pending {
+		b.dialing[index] = nil
+	}
+	if err != nil {
+		pending.err = err
+		b.dialAccess.Unlock()
+		close(pending.done)
+		return
+	}
+	if b.ctx.Err() != nil {
+		pending.err = net.ErrClosed
+		b.dialAccess.Unlock()
+		socket.Close()
+		close(pending.done)
+		return
+	}
+	if existing := b.sockets[index]; existing != nil {
+		if b.mode == modeDetour || existing.remote == destination {
+			pending.socket = existing
+			b.dialAccess.Unlock()
+			socket.Close()
+			close(pending.done)
+			return
 		}
 		b.sockets[index] = nil
-		socket.Close()
-	}
-	var socket *Socket
-	if b.mode == modeConnected {
-		var err error
-		socket, err = dialSocket(b.ctx, b.options.UDPListener, destination, b.readOptions)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		conn, err := b.options.UDPDetour.ListenPacket(b.ctx, destination)
-		if err != nil {
-			return nil, err
-		}
-		socket = newDetourSocket(conn, b.readOptions)
+		existing.Close()
 	}
 	b.sockets[index] = socket
+	pending.socket = socket
 	b.options.Logger.Trace("opened UDP socket for ", destination)
 	b.readers.Go(func() { b.receive(index, socket) })
-	return socket, nil
+	b.dialAccess.Unlock()
+	close(pending.done)
 }
 
 func (b *binding) discard(index int, socket *Socket) {
