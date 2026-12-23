@@ -21,6 +21,8 @@ type Link[T any] struct {
 	access    sync.Mutex
 	running   bool
 	closed    bool
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func NewLink[T any](ctx context.Context, device *wireguard.Device[T], options Options, port uint16) *Link[T] {
@@ -69,6 +71,12 @@ func (l *Link[T]) Start() error {
 	return nil
 }
 
+func (l *Link[T]) Running() bool {
+	l.access.Lock()
+	defer l.access.Unlock()
+	return l.running
+}
+
 func (l *Link[T]) Suspend() {
 	l.access.Lock()
 	defer l.access.Unlock()
@@ -76,8 +84,8 @@ func (l *Link[T]) Suspend() {
 		return
 	}
 	l.running = false
-	l.device.Suspend()
 	l.transport.Unbind()
+	l.device.Suspend()
 }
 
 func (l *Link[T]) Rebind() error {
@@ -92,6 +100,8 @@ func (l *Link[T]) Rebind() error {
 func (l *Link[T]) rebindLocked() error {
 	_, err := l.transport.Bind(l.ctx, l.port)
 	if err != nil {
+		l.running = false
+		l.device.Suspend()
 		return err
 	}
 	l.device.Refresh()
@@ -114,9 +124,12 @@ func (l *Link[T]) listenerError(ctx context.Context, err error) {
 }
 
 func (l *Link[T]) Close() error {
-	l.access.Lock()
-	defer l.access.Unlock()
-	l.closed = true
-	l.running = false
-	return E.Errors(l.transport.Close(), l.device.Close())
+	l.closeOnce.Do(func() {
+		l.access.Lock()
+		l.closed = true
+		l.running = false
+		l.access.Unlock()
+		l.closeErr = E.Errors(l.transport.Close(), l.device.Close())
+	})
+	return l.closeErr
 }

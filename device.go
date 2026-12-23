@@ -29,6 +29,7 @@ type Device[T any] struct {
 
 	access      sync.Mutex
 	running     bool
+	closeOnce   sync.Once
 	network     atomic.Pointer[network[T]]
 	indexAccess sync.RWMutex
 	indices     map[uint32]*Peer[T]
@@ -231,18 +232,20 @@ func (d *Device[T]) Refresh() {
 }
 
 func (d *Device[T]) Close() error {
-	d.access.Lock()
-	previous := d.network.Swap(&network[T]{routes: new(bart.Table[*Peer[T]])})
-	for _, peer := range previous.order {
-		d.removePeer(peer)
-	}
-	d.access.Unlock()
-	close(d.handshakes)
-	close(d.encryption)
-	close(d.decryption)
-	d.workers.Wait()
-	close(d.done)
-	d.options.Logger.Debug("closed WireGuard")
+	d.closeOnce.Do(func() {
+		d.access.Lock()
+		previous := d.network.Swap(&network[T]{routes: new(bart.Table[*Peer[T]])})
+		for _, peer := range previous.order {
+			d.removePeer(peer)
+		}
+		d.access.Unlock()
+		close(d.handshakes)
+		close(d.encryption)
+		close(d.decryption)
+		d.workers.Wait()
+		close(d.done)
+		d.options.Logger.Debug("closed WireGuard")
+	})
 	return nil
 }
 
