@@ -20,7 +20,8 @@ var (
 	unspecified = [2]netip.Addr{netip.IPv4Unspecified(), netip.IPv6Unspecified()}
 )
 
-func listenPair(ctx context.Context, listener Listener, port uint16, options N.ReadWaitOptions, onSelectionChange func(context.Context)) (sockets [2]*Socket, errs [2]error) {
+func listenPair(ctx context.Context, listener Listener, port uint16, options N.ReadWaitOptions, onSelectionChange func(context.Context)) (sockets [2]*Socket, errs [2]error, fatalErr error) {
+	lifecycle := lifecycleListenerFor(listener)
 	for attempt := 0; ; attempt++ {
 		sockets = [2]*Socket{}
 		sharedPort := port
@@ -35,6 +36,10 @@ func listenPair(ctx context.Context, listener Listener, port uint16, options N.R
 				return err
 			})
 			if errs[index] == nil {
+				if trackErr := sockets[index].attachLifecycle(lifecycle); trackErr != nil {
+					closePair(sockets)
+					return [2]*Socket{}, [2]error{}, E.Cause(trackErr, "track ", family, " socket")
+				}
 				sharedPort = sockets[index].LocalPort()
 				if selected != nil {
 					sockets[index].selection = &selection{ctx: ctx, listener: listener, selected: *selected, onChange: onSelectionChange, checked: time.Now()}
@@ -108,14 +113,24 @@ func dialSocket(ctx context.Context, listener Listener, destination M.Socksaddr,
 	if err != nil {
 		return nil, err
 	}
-	return newConnectedSocket(conn, destination, options), nil
+	socket := newConnectedSocket(conn, destination, options)
+	if trackErr := socket.attachLifecycle(lifecycleListenerFor(listener)); trackErr != nil {
+		socket.Close()
+		return nil, E.Cause(trackErr, "track connected UDP socket")
+	}
+	return socket, nil
 }
 
 func (s *Socket) watchEgress(ctx context.Context, listener Listener, logger logger.Logger, family string, options N.ReadWaitOptions) {
+	lifecycle := lifecycleListenerFor(listener)
 	s.stop = listener.WatchUDPEgress(family, logger, func(interfaceIndex int, prefix netip.Prefix, memberControl control.Func) (remove func(), err error) {
 		member, err := listenSocket(ctx, family, netip.AddrPortFrom(prefix.Addr(), s.LocalPort()), memberControl, options)
 		if err != nil {
 			return nil, err
+		}
+		if trackErr := member.attachLifecycle(lifecycle); trackErr != nil {
+			member.Close()
+			return nil, trackErr
 		}
 		member.interfaceIndex = interfaceIndex
 		member.prefix = prefix.Masked()
