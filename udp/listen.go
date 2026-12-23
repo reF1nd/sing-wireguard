@@ -22,22 +22,52 @@ type Listener interface {
 	WatchUDPEgress(network string, logger logger.Logger, add func(prefix netip.Prefix, control control.Func) (remove func(), err error)) (stop func())
 }
 
+// SocketLifecycleListener is an optional extension of Listener for exact socket
+// lifecycle tracking. When implemented, UDPListenerBaseControl is used for the
+// pre-bind control callback, OnUDPSocketCreated is invoked right after each
+// socket is created, and the returned cleanup runs before the socket is closed.
+// If OnUDPSocketCreated returns a non-nil error, the callback must roll back
+// any partial registration itself before returning.
+type SocketLifecycleListener interface {
+	UDPListenerBaseControl() control.Func
+	OnUDPSocketCreated(conn any) (cleanup func(), err error)
+}
+
+func listenerControlFor(listener Listener) (control.Func, SocketLifecycleListener) {
+	if listener == nil {
+		return nil, nil
+	}
+	if lifecycle, ok := listener.(SocketLifecycleListener); ok {
+		return lifecycle.UDPListenerBaseControl(), lifecycle
+	}
+	return listener.UDPListenerControl(), nil
+}
+
 func ListenPair(ctx context.Context, listener Listener, logger logger.Logger, port uint16, options N.ReadWaitOptions, allowPartial bool) ([2]*Socket, error) {
 	var pair [2]*Socket
-	var listenerControl control.Func
-	if listener != nil {
-		listenerControl = listener.UDPListenerControl()
-	}
+	listenerControl, lifecycle := listenerControlFor(listener)
 	for attempt := 0; ; attempt++ {
 		sharedPort := port
 		socket4, err4 := listenSocket(ctx, "udp4", netip.AddrPortFrom(netip.IPv4Unspecified(), port), listenerControl, options)
 		if err4 == nil {
+			if trackErr := socket4.attachLifecycle(lifecycle); trackErr != nil {
+				socket4.Close()
+				return pair, E.Cause(trackErr, "track UDP4 socket")
+			}
 			sharedPort = socket4.LocalPort()
 		} else if !allowPartial && !E.IsMulti(err4, syscall.EAFNOSUPPORT) {
 			return pair, E.Cause(err4, "listen UDP4")
 		}
 		socket6, err6 := listenSocket(ctx, "udp6", netip.AddrPortFrom(netip.IPv6Unspecified(), sharedPort), listenerControl, options)
-		if err6 != nil {
+		if err6 == nil {
+			if trackErr := socket6.attachLifecycle(lifecycle); trackErr != nil {
+				socket6.Close()
+				if socket4 != nil {
+					socket4.Close()
+				}
+				return pair, E.Cause(trackErr, "track UDP6 socket")
+			}
+		} else {
 			if err4 != nil {
 				return pair, E.Errors(E.Cause(err4, "listen UDP4"), E.Cause(err6, "listen UDP6"))
 			}
@@ -82,10 +112,15 @@ func dialStdSocket(ctx context.Context, destination M.Socksaddr, listenerControl
 }
 
 func (s *Socket) watchEgress(ctx context.Context, listener Listener, logger logger.Logger, network string, options N.ReadWaitOptions) {
+	_, lifecycle := listenerControlFor(listener)
 	s.stop = listener.WatchUDPEgress(network, logger, func(prefix netip.Prefix, memberControl control.Func) (remove func(), err error) {
 		member, err := listenSocket(ctx, network, netip.AddrPortFrom(prefix.Addr(), s.localPort), memberControl, options)
 		if err != nil {
 			return nil, err
+		}
+		if trackErr := member.attachLifecycle(lifecycle); trackErr != nil {
+			member.Close()
+			return nil, trackErr
 		}
 		member.prefix = prefix.Masked()
 		s.addMember(member)

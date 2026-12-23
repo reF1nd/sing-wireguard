@@ -37,6 +37,8 @@ type Socket struct {
 	rearHeadroom    int
 
 	native  batchConn
+	raw     any
+	onClose func()
 	prefix  netip.Prefix
 	members atomic.Pointer[[]*Socket]
 	access  sync.Mutex
@@ -46,7 +48,7 @@ type Socket struct {
 }
 
 func newConnectedSocket(conn net.Conn, destination M.Socksaddr, options N.ReadWaitOptions) *Socket {
-	socket := &Socket{conn: bufio.NewUnbindPacketConn(conn), remote: destination}
+	socket := &Socket{conn: bufio.NewUnbindPacketConn(conn), remote: destination, raw: conn}
 	socket.initialize(conn, options)
 	return socket
 }
@@ -63,9 +65,22 @@ func newSocket(conn net.PacketConn, options N.ReadWaitOptions) *Socket {
 	socket := &Socket{
 		conn:      bufio.NewPacketConn(conn),
 		localPort: M.AddrPortFromNet(conn.LocalAddr()).Port(),
+		raw:       conn,
 	}
 	socket.initialize(conn, options)
 	return socket
+}
+
+func (s *Socket) attachLifecycle(lifecycle SocketLifecycleListener) error {
+	if lifecycle == nil {
+		return nil
+	}
+	cleanup, err := lifecycle.OnUDPSocketCreated(s.raw)
+	if err != nil {
+		return err
+	}
+	s.onClose = cleanup
+	return nil
 }
 
 func (s *Socket) initialize(conn any, options N.ReadWaitOptions) {
@@ -146,6 +161,9 @@ func (s *Socket) Close() error {
 	}
 	if s.stop != nil {
 		s.stop()
+	}
+	if s.onClose != nil {
+		s.onClose()
 	}
 	return s.conn.Close()
 }

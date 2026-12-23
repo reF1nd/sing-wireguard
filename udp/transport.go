@@ -12,7 +12,6 @@ import (
 	"github.com/sagernet/sing-wireguard"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
-	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
@@ -243,11 +242,15 @@ func (b *binding) runDial(index int, destination M.Socksaddr, pending *pendingDi
 		err    error
 	)
 	if b.mode == modeConnected {
-		var listenerControl control.Func
-		if b.options.Listener != nil {
-			listenerControl = b.options.Listener.UDPListenerControl()
-		}
+		listenerControl, lifecycle := listenerControlFor(b.options.Listener)
 		socket, err = dialSocket(b.ctx, destination, listenerControl, b.readOptions)
+		if err == nil {
+			if trackErr := socket.attachLifecycle(lifecycle); trackErr != nil {
+				socket.Close()
+				socket = nil
+				err = trackErr
+			}
+		}
 	} else {
 		conn, listenErr := b.dialer.ListenPacket(b.ctx, destination)
 		if listenErr != nil {
