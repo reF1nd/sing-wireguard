@@ -17,16 +17,16 @@ const (
 	errPortForbidden     = windows.WSAEACCES
 )
 
-func listenSocket(ctx context.Context, network string, address netip.AddrPort, configure control.Func, options N.ReadWaitOptions) (*Socket, error) {
+func listenSocket(ctx context.Context, network string, address netip.AddrPort, configure control.Func, options N.ReadWaitOptions, disableGSO bool) (*Socket, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	conn, err := rio.ListenPacket(network, address, options.MTU+options.ReadOverhead, configure)
 	if err == rio.ErrUnavailable {
-		return listenStdSocket(ctx, network, address, configure, options)
+		return listenStdSocket(ctx, network, address, configure, options, disableGSO)
 	}
 	if err != nil {
 		return nil, err
 	}
-	return newSocket(conn, options), nil
+	return newSocket(conn, options, disableGSO), nil
 }

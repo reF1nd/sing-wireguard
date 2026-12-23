@@ -22,6 +22,7 @@ var (
 
 func listenPair(ctx context.Context, listener Listener, port uint16, options N.ReadWaitOptions, onSelectionChange func(context.Context)) (sockets [2]*Socket, errs [2]error, fatalErr error) {
 	lifecycle := lifecycleListenerFor(listener)
+	disableGSO := isGSODisabled(listener)
 	for attempt := 0; ; attempt++ {
 		sockets = [2]*Socket{}
 		sharedPort := port
@@ -32,7 +33,7 @@ func listenPair(ctx context.Context, listener Listener, port uint16, options N.R
 					bindAddress = unspecified[index]
 				}
 				var err error
-				sockets[index], err = listenSocket(ctx, family, netip.AddrPortFrom(bindAddress, sharedPort), listenerControl, options)
+				sockets[index], err = listenSocket(ctx, family, netip.AddrPortFrom(bindAddress, sharedPort), listenerControl, options, disableGSO)
 				return err
 			})
 			if errs[index] == nil {
@@ -81,13 +82,13 @@ func closePair(sockets [2]*Socket) {
 	}
 }
 
-func listenStdSocket(ctx context.Context, network string, address netip.AddrPort, listenerControl control.Func, options N.ReadWaitOptions) (*Socket, error) {
+func listenStdSocket(ctx context.Context, network string, address netip.AddrPort, listenerControl control.Func, options N.ReadWaitOptions, disableGSO bool) (*Socket, error) {
 	listener := net.ListenConfig{Control: listenerControl}
 	conn, err := listener.ListenPacket(ctx, network, address.String())
 	if err != nil {
 		return nil, err
 	}
-	return newSocket(conn, options), nil
+	return newSocket(conn, options, disableGSO), nil
 }
 
 func dialConn(ctx context.Context, listener Listener, destination M.Socksaddr) (net.Conn, *control.Interface, error) {
@@ -113,7 +114,7 @@ func dialSocket(ctx context.Context, listener Listener, destination M.Socksaddr,
 	if err != nil {
 		return nil, err
 	}
-	socket := newConnectedSocket(conn, destination, options)
+	socket := newConnectedSocket(conn, destination, options, isGSODisabled(listener))
 	if trackErr := socket.attachLifecycle(lifecycleListenerFor(listener)); trackErr != nil {
 		socket.Close()
 		return nil, E.Cause(trackErr, "track connected UDP socket")
@@ -123,8 +124,9 @@ func dialSocket(ctx context.Context, listener Listener, destination M.Socksaddr,
 
 func (s *Socket) watchEgress(ctx context.Context, listener Listener, logger logger.Logger, family string, options N.ReadWaitOptions) {
 	lifecycle := lifecycleListenerFor(listener)
+	disableGSO := isGSODisabled(listener)
 	s.stop = listener.WatchUDPEgress(family, logger, func(interfaceIndex int, prefix netip.Prefix, memberControl control.Func) (remove func(), err error) {
-		member, err := listenSocket(ctx, family, netip.AddrPortFrom(prefix.Addr(), s.LocalPort()), memberControl, options)
+		member, err := listenSocket(ctx, family, netip.AddrPortFrom(prefix.Addr(), s.LocalPort()), memberControl, options, disableGSO)
 		if err != nil {
 			return nil, err
 		}

@@ -240,7 +240,7 @@ func (b *binding) runDial(index int, destination M.Socksaddr, pending *pendingDi
 		if listenErr != nil {
 			err = listenErr
 		} else {
-			socket = newDetourSocket(conn, b.readOptions)
+			socket = newDetourSocket(conn, b.readOptions, isGSODisabled(b.options.UDPDetour))
 		}
 	}
 

@@ -71,6 +71,7 @@ func ListenPair(ctx context.Context, listener Listener, detour N.Dialer, logger 
 }
 
 func listenDetour(ctx context.Context, detour N.Dialer, options N.ReadWaitOptions) ([2]*Socket, error) {
+	disableGSO := isGSODisabled(detour)
 	var sockets [2]*Socket
 	for index, address := range unspecified {
 		conn, err := detour.ListenPacket(ctx, M.SocksaddrFrom(address, 0))
@@ -78,7 +79,7 @@ func listenDetour(ctx context.Context, detour N.Dialer, options N.ReadWaitOption
 			closePair(sockets)
 			return [2]*Socket{}, err
 		}
-		sockets[index] = newDetourSocket(conn, options)
+		sockets[index] = newDetourSocket(conn, options, disableGSO)
 	}
 	return sockets, nil
 }

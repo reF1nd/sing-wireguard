@@ -11,6 +11,6 @@ import (
 
 type packetInfo struct{}
 
-func newBatchConn(*net.UDPConn, M.Socksaddr, N.ReadWaitOptions) batchConn {
+func newBatchConn(*net.UDPConn, M.Socksaddr, N.ReadWaitOptions, bool) batchConn {
 	return nil
 }
