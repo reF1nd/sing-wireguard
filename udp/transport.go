@@ -243,7 +243,8 @@ func (b *binding) runDial(index int, destination M.Socksaddr, pending *pendingDi
 	)
 	if b.mode == modeConnected {
 		listenerControl, lifecycle := listenerControlFor(b.options.Listener)
-		socket, err = dialSocket(b.ctx, destination, listenerControl, b.readOptions)
+		disableGSO := isGSODisabled(b.options.Listener)
+		socket, err = dialSocket(b.ctx, destination, listenerControl, b.readOptions, disableGSO)
 		if err == nil {
 			if trackErr := socket.attachLifecycle(lifecycle); trackErr != nil {
 				socket.Close()
@@ -256,7 +257,7 @@ func (b *binding) runDial(index int, destination M.Socksaddr, pending *pendingDi
 		if listenErr != nil {
 			err = listenErr
 		} else {
-			socket = NewDetourSocket(conn, b.readOptions)
+			socket = newDetourSocket(conn, b.readOptions, isGSODisabled(b.dialer))
 		}
 	}
 

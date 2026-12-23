@@ -74,15 +74,17 @@ type udpBatchConn struct {
 	messageTooLong bool
 }
 
-func newBatchConn(conn *net.UDPConn, remote M.Socksaddr, options N.ReadWaitOptions) batchConn {
+func newBatchConn(conn *net.UDPConn, remote M.Socksaddr, options N.ReadWaitOptions, disableGSO bool) batchConn {
 	rawConn, err := conn.SyscallConn()
 	if err != nil {
 		return nil
 	}
-	c := &udpBatchConn{rawConn: rawConn, remote: remote, options: options}
+	c := &udpBatchConn{rawConn: rawConn, remote: remote, options: options, segmentOff: disableGSO}
 	err = rawConn.Control(func(fd uintptr) {
-		_, err := unix.GetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_SEGMENT)
-		c.segmentOff = err != nil
+		if !disableGSO {
+			_, err := unix.GetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_SEGMENT)
+			c.segmentOff = err != nil
+		}
 		// Kernels before 5.12 can enable UDP_GRO but cannot read it back.
 		gro, err := unix.GetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO)
 		c.gro = err == nil && (gro != 0 || unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 1) == nil)

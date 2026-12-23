@@ -46,9 +46,10 @@ func listenerControlFor(listener Listener) (control.Func, SocketLifecycleListene
 func ListenPair(ctx context.Context, listener Listener, logger logger.Logger, port uint16, options N.ReadWaitOptions, allowPartial bool) ([2]*Socket, error) {
 	var pair [2]*Socket
 	listenerControl, lifecycle := listenerControlFor(listener)
+	disableGSO := isGSODisabled(listener)
 	for attempt := 0; ; attempt++ {
 		sharedPort := port
-		socket4, err4 := listenSocket(ctx, "udp4", netip.AddrPortFrom(netip.IPv4Unspecified(), port), listenerControl, options)
+		socket4, err4 := listenSocket(ctx, "udp4", netip.AddrPortFrom(netip.IPv4Unspecified(), port), listenerControl, options, disableGSO)
 		if err4 == nil {
 			if trackErr := socket4.attachLifecycle(lifecycle); trackErr != nil {
 				socket4.Close()
@@ -58,7 +59,7 @@ func ListenPair(ctx context.Context, listener Listener, logger logger.Logger, po
 		} else if !allowPartial && !E.IsMulti(err4, syscall.EAFNOSUPPORT) {
 			return pair, E.Cause(err4, "listen UDP4")
 		}
-		socket6, err6 := listenSocket(ctx, "udp6", netip.AddrPortFrom(netip.IPv6Unspecified(), sharedPort), listenerControl, options)
+		socket6, err6 := listenSocket(ctx, "udp6", netip.AddrPortFrom(netip.IPv6Unspecified(), sharedPort), listenerControl, options, disableGSO)
 		if err6 == nil {
 			if trackErr := socket6.attachLifecycle(lifecycle); trackErr != nil {
 				socket6.Close()
@@ -83,38 +84,38 @@ func ListenPair(ctx context.Context, listener Listener, logger logger.Logger, po
 		pair = [2]*Socket{socket4, socket6}
 		if listener != nil {
 			if socket4 != nil {
-				socket4.watchEgress(ctx, listener, logger, "udp4", options)
+				socket4.watchEgress(ctx, listener, logger, "udp4", options, disableGSO)
 			}
 			if socket6 != nil {
-				socket6.watchEgress(ctx, listener, logger, "udp6", options)
+				socket6.watchEgress(ctx, listener, logger, "udp6", options, disableGSO)
 			}
 		}
 		return pair, nil
 	}
 }
 
-func listenStdSocket(ctx context.Context, network string, address netip.AddrPort, listenerControl control.Func, options N.ReadWaitOptions) (*Socket, error) {
+func listenStdSocket(ctx context.Context, network string, address netip.AddrPort, listenerControl control.Func, options N.ReadWaitOptions, disableGSO bool) (*Socket, error) {
 	listener := net.ListenConfig{Control: listenerControl}
 	conn, err := listener.ListenPacket(ctx, network, address.String())
 	if err != nil {
 		return nil, err
 	}
-	return newSocket(conn, options), nil
+	return newSocket(conn, options, disableGSO), nil
 }
 
-func dialStdSocket(ctx context.Context, destination M.Socksaddr, listenerControl control.Func, options N.ReadWaitOptions) (*Socket, error) {
+func dialStdSocket(ctx context.Context, destination M.Socksaddr, listenerControl control.Func, options N.ReadWaitOptions, disableGSO bool) (*Socket, error) {
 	dialer := net.Dialer{Control: listenerControl}
 	conn, err := dialer.DialContext(ctx, N.NetworkUDP, destination.String())
 	if err != nil {
 		return nil, err
 	}
-	return newConnectedSocket(conn, destination, options), nil
+	return newConnectedSocket(conn, destination, options, disableGSO), nil
 }
 
-func (s *Socket) watchEgress(ctx context.Context, listener Listener, logger logger.Logger, network string, options N.ReadWaitOptions) {
+func (s *Socket) watchEgress(ctx context.Context, listener Listener, logger logger.Logger, network string, options N.ReadWaitOptions, disableGSO bool) {
 	_, lifecycle := listenerControlFor(listener)
 	s.stop = listener.WatchUDPEgress(network, logger, func(prefix netip.Prefix, memberControl control.Func) (remove func(), err error) {
-		member, err := listenSocket(ctx, network, netip.AddrPortFrom(prefix.Addr(), s.localPort), memberControl, options)
+		member, err := listenSocket(ctx, network, netip.AddrPortFrom(prefix.Addr(), s.localPort), memberControl, options, disableGSO)
 		if err != nil {
 			return nil, err
 		}

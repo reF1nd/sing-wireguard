@@ -1,12 +1,16 @@
 package udp
 
 import (
+	"io"
 	"net"
 	"net/netip"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -47,27 +51,209 @@ type Socket struct {
 	closed  atomic.Bool
 }
 
-func newConnectedSocket(conn net.Conn, destination M.Socksaddr, options N.ReadWaitOptions) *Socket {
+type gsoControl interface {
+	DisableGSO() bool
+}
+
+func isGSODisabled(value any) bool {
+	for value != nil {
+		if policy, loaded := value.(gsoControl); loaded {
+			return policy.DisableGSO()
+		}
+		if writer, loaded := value.(N.WithUpstreamWriter); loaded {
+			if upstream := writer.UpstreamWriter(); upstream != nil {
+				value = upstream
+				continue
+			}
+		}
+		switch upstream := value.(type) {
+		case common.WithUpstream:
+			value = upstream.Upstream()
+		case interface{ NetConn() net.Conn }:
+			value = upstream.NetConn()
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+var (
+	_ N.PacketBatchWriteCreator          = noGSOPacketConn{}
+	_ N.ConnectedPacketBatchWriteCreator = noGSOPacketConn{}
+)
+
+type noGSOPacketConn struct {
+	N.PacketConn
+}
+
+func (c noGSOPacketConn) DisableGSO() bool {
+	return true
+}
+
+func (c noGSOPacketConn) Upstream() any {
+	return c.PacketConn
+}
+
+func (c noGSOPacketConn) ReaderReplaceable() bool {
+	return true
+}
+
+func (c noGSOPacketConn) WriterReplaceable() bool {
+	return false
+}
+
+type noGSOSyscallPacketWriter struct {
+	N.PacketWriter
+	rawConn syscall.RawConn
+}
+
+func (w noGSOSyscallPacketWriter) DisableGSO() bool {
+	return true
+}
+
+func (w noGSOSyscallPacketWriter) SyscallConn() (syscall.RawConn, error) {
+	return w.rawConn, nil
+}
+
+func (w noGSOSyscallPacketWriter) Upstream() any {
+	return w.PacketWriter
+}
+
+func syscallConnForWrite(writer any) syscall.RawConn {
+	if sc, ok := writer.(syscall.Conn); ok {
+		if rawConn, err := sc.SyscallConn(); err == nil && rawConn != nil {
+			return rawConn
+		}
+	}
+	if ioWriter, ok := writer.(io.Writer); ok {
+		_, rawConn := N.SyscallConnForWrite(ioWriter)
+		return rawConn
+	}
+	return nil
+}
+
+func nextReplaceableWriter(writer any) (any, bool) {
+	u, ok := writer.(N.WriterWithUpstream)
+	if !ok || !u.WriterReplaceable() {
+		return nil, false
+	}
+	if wu, ok := writer.(N.WithUpstreamWriter); ok {
+		if upstream := wu.UpstreamWriter(); upstream != nil {
+			return upstream, true
+		}
+	}
+	if cu, ok := writer.(common.WithUpstream); ok {
+		if upstream := cu.Upstream(); upstream != nil {
+			return upstream, true
+		}
+	}
+	return nil, false
+}
+
+func (c noGSOPacketConn) CreatePacketBatchWriter() (N.PacketBatchWriter, bool) {
+	var curr any = c.PacketConn
+	for curr != nil {
+		if batchCreator, ok := curr.(N.PacketBatchWriteCreator); ok {
+			w, created := batchCreator.CreatePacketBatchWriter()
+			if created && isGSODisabled(w) {
+				return w, true
+			}
+			return nil, false
+		}
+		if batchWriter, ok := curr.(N.PacketBatchWriter); ok {
+			if isGSODisabled(batchWriter) {
+				return batchWriter, true
+			}
+			return nil, false
+		}
+		if rawConn := syscallConnForWrite(curr); rawConn != nil {
+			pw, ok := curr.(N.PacketWriter)
+			if !ok {
+				pw = c.PacketConn
+			}
+			return bufio.CreatePacketBatchWriter(noGSOSyscallPacketWriter{
+				PacketWriter: pw,
+				rawConn:      rawConn,
+			})
+		}
+		next, ok := nextReplaceableWriter(curr)
+		if !ok {
+			return nil, false
+		}
+		curr = next
+	}
+	return nil, false
+}
+
+func (c noGSOPacketConn) CreateConnectedPacketBatchWriter() (N.ConnectedPacketBatchWriter, bool) {
+	var curr any = c.PacketConn
+	for curr != nil {
+		if batchCreator, ok := curr.(N.ConnectedPacketBatchWriteCreator); ok {
+			w, created := batchCreator.CreateConnectedPacketBatchWriter()
+			if created && isGSODisabled(w) {
+				return w, true
+			}
+			if unbind, ok := curr.(*bufio.UnbindPacketConn); ok {
+				if rawConn := syscallConnForWrite(unbind.ExtendedConn); rawConn != nil {
+					return bufio.CreateConnectedPacketBatchWriter(noGSOSyscallPacketWriter{
+						PacketWriter: c.PacketConn,
+						rawConn:      rawConn,
+					})
+				}
+			}
+			return nil, false
+		}
+		if batchWriter, ok := curr.(N.ConnectedPacketBatchWriter); ok {
+			if isGSODisabled(batchWriter) {
+				return batchWriter, true
+			}
+			return nil, false
+		}
+		if rawConn := syscallConnForWrite(curr); rawConn != nil {
+			pw, ok := curr.(N.PacketWriter)
+			if !ok {
+				pw = c.PacketConn
+			}
+			return bufio.CreateConnectedPacketBatchWriter(noGSOSyscallPacketWriter{
+				PacketWriter: pw,
+				rawConn:      rawConn,
+			})
+		}
+		next, ok := nextReplaceableWriter(curr)
+		if !ok {
+			return nil, false
+		}
+		curr = next
+	}
+	return nil, false
+}
+
+func newConnectedSocket(conn net.Conn, destination M.Socksaddr, options N.ReadWaitOptions, disableGSO bool) *Socket {
 	socket := &Socket{conn: bufio.NewUnbindPacketConn(conn), remote: destination, raw: conn}
-	socket.initialize(conn, options)
+	socket.initialize(conn, options, disableGSO || isGSODisabled(conn))
 	return socket
 }
 
 func NewDetourSocket(conn net.PacketConn, options N.ReadWaitOptions) *Socket {
-	socket := newSocket(conn, options)
+	return newDetourSocket(conn, options, isGSODisabled(conn))
+}
+
+func newDetourSocket(conn net.PacketConn, options N.ReadWaitOptions, disableGSO bool) *Socket {
+	socket := newSocket(conn, options, disableGSO || isGSODisabled(conn))
 	socket.localPort = 0
 	socket.frontHeadroom = N.CalculateFrontHeadroom(socket.conn)
 	socket.rearHeadroom = N.CalculateRearHeadroom(socket.conn)
 	return socket
 }
 
-func newSocket(conn net.PacketConn, options N.ReadWaitOptions) *Socket {
+func newSocket(conn net.PacketConn, options N.ReadWaitOptions, disableGSO bool) *Socket {
 	socket := &Socket{
 		conn:      bufio.NewPacketConn(conn),
 		localPort: M.AddrPortFromNet(conn.LocalAddr()).Port(),
 		raw:       conn,
 	}
-	socket.initialize(conn, options)
+	socket.initialize(conn, options, disableGSO || isGSODisabled(conn))
 	return socket
 }
 
@@ -83,15 +269,18 @@ func (s *Socket) attachLifecycle(lifecycle SocketLifecycleListener) error {
 	return nil
 }
 
-func (s *Socket) initialize(conn any, options N.ReadWaitOptions) {
+func (s *Socket) initialize(conn any, options N.ReadWaitOptions, disableGSO bool) {
 	options.ReadOverhead = N.CalculateReaderOverhead(s.conn)
 	options.BatchSize = bufio.DefaultPacketReadBatchSize
 	s.readOptions = options
 	if raw, ok := conn.(*net.UDPConn); ok {
-		s.native = newBatchConn(raw, s.remote, options)
+		s.native = newBatchConn(raw, s.remote, options, disableGSO)
 		if s.native != nil {
 			return
 		}
+	}
+	if disableGSO && !isGSODisabled(s.conn) && (runtime.GOOS == "linux" || runtime.GOOS == "android") {
+		s.conn = noGSOPacketConn{PacketConn: s.conn}
 	}
 	if s.remote.IsValid() {
 		s.connectedWriter = bufio.NewConnectedPacketBatchWriter(s.conn)
